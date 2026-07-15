@@ -74,9 +74,8 @@ O directamente desde RStudio, abriendo el `.qmd` y usando el botón **Render**.
 ## 📚 Fuente de los datos
 
 Instituto Nacional de Estadística y Censos (INEC), Ecuador — Encuesta Nacional de Empleo,
-Desempleo y Subempleo (ENEMDU), Módulo Consumidor, septiembre 2021.
+# Desempleo y Subempleo (ENEMDU), Módulo Consumidor, septiembre 2021.
 
 ## ✍️ Autor
 
 Alexander López — Estudiante de Desarrollo de Software, Universidad UTE (Quito, Ecuador)
-*(elaborado con apoyo de Claude, Anthropic)*
