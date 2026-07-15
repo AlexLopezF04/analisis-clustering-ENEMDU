@@ -1,0 +1,350 @@
+---
+title: "Análisis de Clustering — ENEMDU (Sept. 2021)"
+subtitle: "Evaluación de tendencia de agrupamiento y asignación de clusters"
+author: "Alexander López"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    theme: cosmo
+    code-fold: false
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+## 1. Introducción
+
+Este documento replica, sobre un nuevo conjunto de datos, el flujo de trabajo de clustering propuesto en el script de referencia (dataset `iris`), utilizando el ecosistema `tidymodels` a través del paquete `tidyclust`. El conjunto de datos utilizado corresponde a la **Encuesta Nacional de Empleo, Desempleo y Subempleo (ENEMDU) — Módulo Consumidor**, levantada por el INEC en **septiembre de 2021**, insumo con el que el Banco Central del Ecuador construye el **Índice de Confianza del Consumidor (ICC)**.
+
+El flujo de trabajo es el siguiente:
+
+1.  Preparación de los datos (selección de variables cuantitativas de interés).
+2.  Evaluación de la **tendencia de agrupamiento** mediante el **estadístico de Hopkins** y un **VAT (Visual Assessment of Tendency)**.
+3.  Determinación del número óptimo de clusters mediante el **método del codo (Elbow)**.
+4.  Ejecución del clustering con `tidyclust::k_means()`.
+5.  Asignación del cluster correspondiente a cada observación y validación informal contra una variable externa (`area`: urbano/rural).
+
+### 1.1 Nota metodológica importante
+
+El dataset ENEMDU-consumidor **no contiene variables continuas de razón** como las de `iris` (largo/ancho de pétalo y sépalo). Sus columnas de contenido son **23 ítems de percepción económica del hogar** (`c01` a `c21a`), codificados en **escalas ordinales tipo Likert de 2 a 4 categorías** (por ejemplo, percepción de si la situación económica del hogar/país mejoró, se mantuvo o empeoró, y la conveniencia de comprar bienes duraderos). El resto de columnas del archivo (`ciudad`, `conglomerado`, `panelm`, `vivienda`, `hogar`, `estrato`, `fexp`, `upm`, `id_vivienda`, `id_hogar`, `periodo`) son identificadores geográficos, muestrales o de diseño de la encuesta y **no se usan como variables de clustering**.
+
+Siguiendo una práctica común en segmentación de consumidores con encuestas de percepción (y de forma análoga a como el propio BCE agrega estos ítems para construir el ICC), estas variables ordinales se tratan aquí como **variables cuasi-cuantitativas** (escalas numéricas discretas), lo cual permite aplicar el mismo flujo de k-means. Esta es una decisión metodológica explícita, no una equivalencia perfecta con variables continuas.
+
+## 2. Paquetes requeridos
+
+```{r}
+#| label: librerias
+
+pacman::p_load(tidyverse,   # manipulación y visualización de datos
+tidymodels,  # metodología tidy para modelado
+tidyclust,   # clustering en formato tidy
+factoextra,  # visualización de clustering (codo, VAT, cluster plot)
+hopkins,     # estadístico de Hopkins
+cluster,     # utilidades de clustering
+readr)       # lectura de archivos delimitados con configuración regional
+```
+
+## 3. Preparación de los datos
+
+Se carga el archivo `inec_enemdu_consumidor_2021_septiembre.csv`, delimitado por `;` y con coma decimal (formato típico de exportación INEC). Se seleccionan únicamente los 23 ítems de percepción económica (`c01`–`c21a`) como variables para el clustering, y se conserva `area` por separado (no se incluye en el clustering) para usarla más adelante como validación externa informal, igual que se hizo con `Species` en el script de referencia.
+
+```{r}
+#| label: carga-datos
+
+enemdu <- read_delim(
+  "inec_enemdu_consumidor_2021_septiembre.csv",
+  delim = ";",
+  locale = locale(decimal_mark = ",", encoding = "UTF-8"),
+  show_col_types = FALSE
+)
+
+glimpse(enemdu)
+```
+
+```{r}
+#| label: prep-datos
+
+# Variables de percepción económica (escalas ordinales tipo Likert)
+items_percepcion <- c("c01", "c02", "c03", "c04a", "c05a", "c05b", "c06a", "c06b",
+                       "c07", "c08a", "c09", "c10", "c11", "c12", "c13", "c14",
+                       "c15a", "c16a", "c17a", "c18", "c19", "c20a", "c21a")
+
+enemdu_cuant <- enemdu |>
+  select(all_of(items_percepcion))
+
+glimpse(enemdu_cuant)
+
+# Estandarización de variables (recomendado para k-means, dado que combinan
+# escalas de 2, 3 y 4 categorías)
+enemdu_scaled <- enemdu_cuant |>
+  scale() |>
+  as.data.frame()
+
+summary(enemdu_scaled)
+```
+
+Dado que el conjunto de datos tiene `r nrow(enemdu_scaled)` observaciones, algunos pasos exploratorios (VAT en particular) se calculan sobre una **muestra aleatoria** por razones de costo computacional (una matriz de distancias completa de \~8,700 x 8,700 es impráctica de visualizar). El ajuste del modelo de k-means sí se realiza sobre el **conjunto completo**.
+
+```{r}
+#| label: muestra-vat
+
+set.seed(123)
+
+muestra_vat <- enemdu_scaled |>
+  slice_sample(n = 400)
+```
+
+## 4. Evaluación de la tendencia de agrupamiento (Clustering Tendency)
+
+Antes de aplicar cualquier algoritmo de clustering es fundamental verificar que los datos **tienen una estructura de agrupamiento real** y no son simplemente ruido aleatorio (uniforme). Para ello se usan dos herramientas complementarias.
+
+### 4.1 Estadístico de Hopkins
+
+El estadístico de Hopkins compara la distribución espacial de los datos reales frente a una distribución generada aleatoriamente. Valores cercanos a **0,5** indican datos distribuidos uniformemente (sin estructura de clusters), mientras que valores **cercanos a 1** indican una fuerte tendencia al agrupamiento. Se calcula sobre el conjunto completo, usando un tamaño de submuestra interno `m` moderado (recomendado para bases grandes).
+
+```{r}
+#| label: hopkins-stat
+
+set.seed(123)
+
+hopkins_stat <- hopkins::hopkins(enemdu_scaled, m = 300)
+
+hopkins_stat
+```
+
+```{r}
+#| label: hopkins-interpretacion
+#| echo: false
+
+cat(sprintf(
+  "El estadístico de Hopkins obtenido es %.4f.\n%s",
+  hopkins_stat,
+  ifelse(hopkins_stat > 0.75,
+         "Esto sugiere una fuerte tendencia al agrupamiento en los datos (valor cercano a 1).",
+         ifelse(hopkins_stat > 0.5,
+                "Esto sugiere cierta tendencia al agrupamiento en los datos.",
+                "Esto sugiere que los datos NO presentan una estructura clara de agrupamiento (esperable en variables ordinales tipo Likert con pocos niveles, ya que generan muchas observaciones empatadas)."))
+))
+```
+
+### 4.2 VAT (Visual Assessment of Tendency)
+
+El VAT ordena la matriz de disimilitud (distancias) de manera que los posibles clusters se visualicen como bloques oscuros a lo largo de la diagonal. Se calcula sobre la muestra de 400 observaciones definida anteriormente.
+
+```{r}
+#| label: vat-plot
+#| fig-cap: "VAT: Evaluación visual de la tendencia de agrupamiento (muestra n = 400)"
+
+fviz_dist(dist(muestra_vat), show_labels = FALSE) +
+  labs(title = "VAT - Matriz de disimilitud ordenada (muestra)")
+```
+
+Interpreta el gráfico anterior en conjunto con el estadístico de Hopkins: si se observan bloques diagonales relativamente definidos, hay evidencia de estructura de agrupamiento; si la imagen luce homogénea sin bloques claros, es consistente con la naturaleza discreta y acotada (2 a 4 categorías) de los ítems tipo Likert, que tiende a producir agrupamientos menos nítidos que variables continuas como las de `iris`.
+
+## 5. Determinación del número óptimo de clusters (Método del Codo)
+
+Se utiliza `tidyclust` para ajustar modelos de k-means con distintos valores de *k* (número de clusters) sobre el **conjunto de datos completo**, evaluando la suma de cuadrados dentro de los clusters (`WSS`) para identificar el "codo" de la curva.
+
+```{r}
+#| label: elbow-tidyclust
+
+set.seed(123)
+
+# Especificación del modelo k-means en tidyclust
+kmeans_spec <- k_means(num_clusters = tune()) |>
+  set_engine("stats")
+
+# tune_cluster() requiere un preprocesador formal: receta o fórmula dentro de un workflow
+enemdu_recipe <- recipe(~ ., data = enemdu_scaled)
+
+kmeans_wf <- workflow() |>
+  add_recipe(enemdu_recipe) |>
+  add_model(kmeans_spec)
+
+# Rejilla de valores de k a evaluar
+k_grid <- grid_regular(num_clusters(range = c(1, 10)), levels = 10)
+
+# Validación cruzada tipo "bootstrap" para tuning (tidyclust requiere un objeto rsample)
+enemdu_resamples <- bootstraps(enemdu_scaled, times = 10)
+
+# Búsqueda de k óptimo con tune_cluster()
+res_tuning <- tune_cluster(
+  kmeans_wf,
+  resamples = enemdu_resamples,
+  grid = k_grid,
+  control = control_grid(save_pred = TRUE, extract = identity)
+)
+
+metricas_tuning <- res_tuning |>
+  collect_metrics()
+
+metricas_tuning
+```
+
+```{r}
+#| label: elbow-plot
+#| fig-cap: "Método del codo — Suma de cuadrados dentro de los clusters (WSS) vs. número de clusters (k)"
+
+metricas_tuning |>
+  filter(.metric == "sse_within_total") |>
+  ggplot(aes(x = num_clusters, y = mean)) +
+  geom_line(color = "steelblue", linewidth = 1) +
+  geom_point(color = "steelblue", size = 2.5) +
+  scale_x_continuous(breaks = 1:10) +
+  labs(
+    title = "Método del Codo (Elbow Method)",
+    subtitle = "Determinación del número óptimo de clusters (k) — ENEMDU consumidor",
+    x = "Número de clusters (k)",
+    y = "WSS promedio (Suma de cuadrados dentro de clusters)"
+  ) +
+  theme_minimal(base_size = 13)
+```
+
+```{r}
+#| label: elbow-factoextra
+#| fig-cap: "Validación del método del codo con factoextra"
+
+fviz_nbclust(enemdu_scaled, kmeans, method = "wss", k.max = 10, nstart = 5) +
+  labs(title = "Método del codo (validación con factoextra)")
+```
+
+> **Importante:** el valor de `k_optimo` fijado abajo (`4`) es un punto de partida razonable desde la teoría (segmentos de consumidores tipo *optimista / moderado-optimista / moderado-pesimista / pesimista*), pero **debe ajustarse observando el "codo" real** en los dos gráficos anteriores una vez que renderices el documento en tu equipo, ya que ese punto de inflexión no puede determinarse sin ejecutar el código.
+
+```{r}
+#| label: k-optimo
+
+# Número óptimo de clusters — AJUSTAR según el codo observado al renderizar
+k_optimo <- 4
+k_optimo
+```
+
+## 6. Ejecución del clustering final con `tidyclust`
+
+Una vez determinado el número óptimo de clusters, se ajusta el modelo final de k-means sobre el conjunto de datos completo utilizando `tidyclust`.
+
+```{r}
+#| label: modelo-final
+
+set.seed(123)
+
+kmeans_final_spec <- k_means(num_clusters = k_optimo) |>
+  set_engine("stats")
+
+kmeans_final_fit <- kmeans_final_spec |>
+  fit(~., data = enemdu_scaled)
+
+kmeans_final_fit
+```
+
+### 6.1 Resumen del modelo
+
+```{r}
+#| label: resumen-modelo
+
+# Centroides de los clusters
+extract_centroids(kmeans_final_fit)
+
+# Métricas de ajuste (Sum of Squares)
+sse_within_total(kmeans_final_fit)
+sse_total(kmeans_final_fit)
+sse_ratio(kmeans_final_fit)
+```
+
+## 7. Asignación de clusters a cada observación
+
+Se extraen las asignaciones de cluster generadas por el modelo y se agregan como una nueva columna al dataset original (incluyendo `area`, para fines comparativos, aunque esta variable no participó en el clustering).
+
+```{r}
+#| label: asignacion-clusters
+
+asignaciones <- extract_cluster_assignment(kmeans_final_fit)
+
+enemdu_con_clusters <- enemdu |>
+  bind_cols(asignaciones) |>
+  rename(cluster_asignado = .cluster) |>
+  mutate(area_lbl = if_else(area == 1, "Urbano", "Rural"))
+
+head(enemdu_con_clusters, 10)
+```
+
+### 7.1 Tabla de contingencia: Cluster vs. Área (urbano/rural)
+
+Como validación informal (recordando que `area` no se usó en el clustering), se compara la asignación de clusters contra el área de residencia del hogar:
+
+```{r}
+#| label: tabla-contingencia
+
+tabla_comparativa <- table(
+  Cluster = enemdu_con_clusters$cluster_asignado,
+  Area = enemdu_con_clusters$area_lbl
+)
+
+tabla_comparativa
+
+# Proporciones por fila (dentro de cada cluster)
+prop.table(tabla_comparativa, margin = 1) |>
+  round(3)
+```
+
+### 7.2 Perfil promedio de cada cluster
+
+Al tratarse de ítems ordinales, es útil complementar la tabla de contingencia con el promedio de cada ítem por cluster, para interpretar el "perfil de percepción económica" de cada grupo.
+
+```{r}
+#| label: perfil-clusters
+
+enemdu_con_clusters |>
+  group_by(cluster_asignado) |>
+  summarise(across(all_of(items_percepcion), mean), n = n()) |>
+  arrange(cluster_asignado)
+```
+
+### 7.3 Visualización de los clusters
+
+Dado que los ítems son discretos (2 a 4 niveles), se usa `geom_jitter()` para evitar que los puntos se sobrepongan por completo.
+
+```{r}
+#| label: viz-clusters
+#| fig-cap: "Visualización de los clusters (c01 vs c02, con jitter)"
+
+enemdu_con_clusters |>
+  ggplot(aes(x = c01, y = c02, color = cluster_asignado, shape = area_lbl)) +
+  geom_jitter(size = 2, alpha = 0.5, width = 0.15, height = 0.15) +
+  labs(
+    title = "Clusters obtenidos con k-means (tidyclust)",
+    subtitle = paste0("k = ", k_optimo, " clusters — ENEMDU consumidor sept. 2021"),
+    x = "c01 (percepción económica del hogar)",
+    y = "c02 (percepción económica del país)",
+    color = "Cluster asignado",
+    shape = "Área"
+  ) +
+  theme_minimal(base_size = 13) +
+  scale_color_brewer(palette = "Set1")
+```
+
+```{r}
+#| label: viz-pca
+#| fig-cap: "Clusters proyectados en las dos primeras componentes principales"
+
+fviz_cluster(
+  list(data = enemdu_scaled, cluster = as.integer(enemdu_con_clusters$cluster_asignado)),
+  geom = "point",
+  ellipse.type = "convex",
+  palette = "Set1",
+  ggtheme = theme_minimal(),
+  pointsize = 0.8,
+  alpha = 0.4
+) +
+  labs(title = "Clusters k-means proyectados en componentes principales (PCA)")
+```
+
+## 8. Conclusiones
+
+- A diferencia de `iris`, el dataset ENEMDU-consumidor no aporta variables continuas de razón; se trabajó con 23 ítems ordinales de percepción económica tratados como variables cuasi-cuantitativas, decisión documentada explícitamente en la sección 1.1.
+- El estadístico de Hopkins y el VAT (sobre muestra) permiten evaluar si existe una estructura de agrupamiento real más allá del ruido; con variables Likert de pocos niveles es esperable una tendencia más débil que en variables continuas.
+- El **método del codo** sugiere un valor de *k* que debe confirmarse visualmente al renderizar (se dejó `k_optimo <- 4` como punto de partida razonable, ajustable).
+- El modelo de k-means ajustado con `tidyclust` permitió segmentar los hogares según su patrón de respuesta a las preguntas de percepción económica, y la tabla de contingencia contra `area` (urbano/rural) y el perfil promedio por cluster ofrecen una primera lectura sustantiva de los segmentos encontrados (por ejemplo, clusters con percepción más optimista vs. más pesimista sobre la economía del hogar y del país).
+- El flujo de trabajo completo (evaluación de tendencia → selección de k → ajuste → asignación) se realizó siguiendo el mismo paradigma **tidy** del script de referencia, aprovechando la integración de `tidyclust` con el ecosistema `tidymodels`.
