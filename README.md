@@ -1,5 +1,7 @@
 # Análisis de Clustering — ENEMDU Módulo Consumidor (Septiembre 2021)
 
+📄 **[Ver reporte renderizado (HTML)](https://alexlopezf04.github.io/analisis-clustering-ENEMDU/analisis-clustering-ENEMDU.html)**
+
 Análisis de segmentación de hogares mediante **k-means** (con el ecosistema `tidymodels` /
 `tidyclust`), aplicado a los ítems de percepción económica del **Módulo Consumidor de la
 ENEMDU** (Encuesta Nacional de Empleo, Desempleo y Subempleo), levantada por el INEC en
